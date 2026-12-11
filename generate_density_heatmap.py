@@ -14,6 +14,8 @@ and zero aircraft identifiers exposed in the client-side HTML.
 """
 
 import base64
+import contextlib
+import ctypes
 import gc
 import io
 import json
@@ -26,9 +28,18 @@ import folium
 import matplotlib.colors as mcolors
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 from folium.plugins import Fullscreen, MousePosition
 from folium.raster_layers import ImageOverlay
 from PIL import Image, ImageFilter
+
+
+def _release_memory() -> None:
+    """Run Python GC and return freed glibc heap arenas to the OS on Linux."""
+    gc.collect()
+    with contextlib.suppress(Exception):
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_PARQUET = os.path.join(SCRIPT_DIR, "processed_flight_paths.parquet")
@@ -87,47 +98,28 @@ ZOOM_TIERS = {
 TRANSPARENT_PIXEL_URI = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAKey=="
 
 
-def render_single_zoom_raster(
-    pts_lat: np.ndarray,
-    pts_lon: np.ndarray,
-    weights: np.ndarray | None,
-    lat_min: float,
-    lat_max: float,
-    lon_min: float,
-    lon_max: float,
+def render_zoom_raster_from_hist(
+    hist: np.ndarray,
     lut_256: np.ndarray,
     zoom_cfg: dict[str, Any],
 ) -> str:
     """
-    Renders an ultra-strong, vibrant RGBA PNG raster for a specific zoom level.
+    Renders an ultra-strong, vibrant RGBA PNG raster from a pre-accumulated 2D histogram.
     Uses memory-efficient 256-color uint8 lookup table (LUT) and fast PNG encoding.
-    Returns base64 data URI string or empty string if no valid points.
+    Returns base64 data URI string or empty string if histogram is empty.
     """
-    if len(pts_lat) == 0:
+    if hist.size == 0 or hist.max() == 0:
         return ""
 
-    grid_h = zoom_cfg["grid_h"]
-    grid_w = zoom_cfg["grid_w"]
+    grid_h, grid_w = hist.shape
     blur_r = zoom_cfg["blur"]
     p_norm = zoom_cfg["p_norm"]
     gamma = zoom_cfg["gamma"]
 
-    # 2D Histogram
-    hist, _, _ = np.histogram2d(
-        pts_lat,
-        pts_lon,
-        bins=[grid_h, grid_w],
-        range=[[lat_min, lat_max], [lon_min, lon_max]],
-        weights=weights,
-    )
-
-    if hist.max() == 0:
-        return ""
-
     # Logarithmic compression to prevent runway hotspots from drowning out cruising lanes
-    log_hist = np.log1p(hist)
-    m = log_hist.max()
-    if m == 0:
+    log_hist = np.log1p(hist.astype(np.float64, copy=False))
+    m = float(log_hist.max())
+    if m == 0.0:
         return ""
 
     norm_raw = (log_hist / m * 255.0).astype(np.uint8)
@@ -166,7 +158,6 @@ def render_single_zoom_raster(
     buf.close()
 
     del (
-        hist,
         log_hist,
         norm_raw,
         img_gray,
@@ -180,6 +171,41 @@ def render_single_zoom_raster(
         out_img,
     )
     return f"data:image/png;base64,{b64_str}"
+
+
+def render_single_zoom_raster(
+    pts_lat: np.ndarray,
+    pts_lon: np.ndarray,
+    weights: np.ndarray | None,
+    lat_min: float,
+    lat_max: float,
+    lon_min: float,
+    lon_max: float,
+    lut_256: np.ndarray,
+    zoom_cfg: dict[str, Any],
+) -> str:
+    """
+    Renders an ultra-strong, vibrant RGBA PNG raster for a specific zoom level.
+    Uses memory-efficient 256-color uint8 lookup table (LUT) and fast PNG encoding.
+    Returns base64 data URI string or empty string if no valid points.
+    """
+    if len(pts_lat) == 0:
+        return ""
+
+    grid_h = zoom_cfg["grid_h"]
+    grid_w = zoom_cfg["grid_w"]
+
+    # 2D Histogram
+    hist, _, _ = np.histogram2d(
+        pts_lat,
+        pts_lon,
+        bins=[grid_h, grid_w],
+        range=[[lat_min, lat_max], [lon_min, lon_max]],
+        weights=weights,
+    )
+    uri = render_zoom_raster_from_hist(hist, lut_256, zoom_cfg)
+    del hist
+    return uri
 
 
 def build_public_density_map(
@@ -200,49 +226,25 @@ def build_public_density_map(
                         Yellow (2000-3000m), Teal (3000-5000m), Green (5000m+),
                         and Combined All-Altitudes.
     """
-    loaded_from_file = False
-    if isinstance(df, str):
-        parquet_file = df
+    loaded_from_file = isinstance(df, str)
+    parquet_file: str | None = None
+    if loaded_from_file:
+        parquet_file = str(df)
         if not os.path.exists(parquet_file):
             raise FileNotFoundError(f"Input Parquet file not found: {parquet_file}")
-        print(f"📂 Loading trajectory points for density map from: {parquet_file}")
-        desired_cols = [
-            "latitude",
-            "longitude",
-            "altitude_tier",
-            "ground_noise_dba",
-            "aircraft_type_group",
-            "timestamp",
-        ]
-        try:
-            df = pd.read_parquet(parquet_file, columns=desired_cols)
-        except Exception as e:  # noqa: BLE001
-            print(f"⚠️ Column projection read note: {e}. Attempting full read...")
-            df = pd.read_parquet(parquet_file)
-        if "latitude" in df.columns:
-            df["latitude"] = df["latitude"].astype(np.float32)
-        if "longitude" in df.columns:
-            df["longitude"] = df["longitude"].astype(np.float32)
-        if "altitude_tier" in df.columns:
-            df["altitude_tier"] = df["altitude_tier"].astype("category")
-        if "aircraft_type_group" in df.columns:
-            df["aircraft_type_group"] = df["aircraft_type_group"].astype("category")
-        loaded_from_file = True
-        print(
-            f"  • Ingested {len(df):,} waypoints ({df.memory_usage(deep=True).sum() / 1024 / 1024:.2f} MB in RAM)"
+        print(f"📂 Streaming trajectory points for density map from: {parquet_file}")
+    else:
+        # Bounding box filter for in-memory DataFrame fallback
+        mask_bbox = (
+            (df["latitude"] >= lat_min)
+            & (df["latitude"] <= lat_max)
+            & (df["longitude"] >= lon_min)
+            & (df["longitude"] <= lon_max)
         )
-
-    # Bounding box filter
-    mask_bbox = (
-        (df["latitude"] >= lat_min)
-        & (df["latitude"] <= lat_max)
-        & (df["longitude"] >= lon_min)
-        & (df["longitude"] <= lon_max)
-    )
-    df = df[mask_bbox].copy()
-    print(
-        f"  • Filtered to bbox [{lat_min:.4f}, {lat_max:.4f}] N, [{lon_min:.4f}, {lon_max:.4f}] E: {len(df):,} records"
-    )
+        df = df[mask_bbox].copy()
+        print(
+            f"  • Filtered to bbox [{lat_min:.4f}, {lat_max:.4f}] N, [{lon_min:.4f}, {lon_max:.4f}] E: {len(df):,} records"
+        )
 
     if region_name is None:
         region_name = f"Map Region [{lat_min:.2f}° to {lat_max:.2f}° N, {lon_min:.2f}° to {lon_max:.2f}° E]"
@@ -397,70 +399,265 @@ def build_public_density_map(
     print(f"  • Aircraft types: {[c['id'] for c in AIRCRAFT_CONFIGS]}")
     print(f"  • Zoom tiers    : {list(ZOOM_TIERS.keys())}")
 
-    # Process all (noise, aircraft) single-select combinations
-    for noise_cfg in NOISE_CONFIGS:
-        noise_id = noise_cfg["id"]
-        noise_val = noise_cfg["val"]
+    t_min = 0
+    t_max = 0
+    total_unfiltered_pts = 0
 
-        if noise_val is None or "ground_noise_dba" not in df.columns:
-            df_noise = df
-        else:
-            df_noise = df[df["ground_noise_dba"] >= noise_val]
+    if loaded_from_file and parquet_file is not None:
+        # Low-RAM streaming raster accumulation via PyArrow iter_batches (< 220 MiB peak)
+        pf = pq.ParquetFile(parquet_file)
+        schema_names = set(pf.schema_arrow.names)
+        read_cols = [
+            c
+            for c in [
+                "latitude",
+                "longitude",
+                "altitude_tier",
+                "ground_noise_dba",
+                "aircraft_type_group",
+            ]
+            if c in schema_names
+        ]
+        # Fast timestamp bounds from Parquet row-group metadata
+        if "timestamp" in schema_names:
+            ts_idx = pf.schema_arrow.get_field_index("timestamp")
+            ts_mins = []
+            ts_maxs = []
+            for rg_i in range(pf.num_row_groups):
+                st = pf.metadata.row_group(rg_i).column(ts_idx).statistics
+                if st and st.has_min_max:
+                    ts_mins.append(int(st.min))
+                    ts_maxs.append(int(st.max))
+            if ts_mins and ts_maxs:
+                t_min = min(ts_mins)
+                t_max = max(ts_maxs)
 
-        for ac_cfg in AIRCRAFT_CONFIGS:
-            ac_id = ac_cfg["id"]
-            ac_groups = ac_cfg["groups"]
-            if ac_groups is None or "aircraft_type_group" not in df.columns:
-                df_curr = df_noise
-            else:
-                df_curr = df_noise[df_noise["aircraft_type_group"].isin(ac_groups)]
+        tier_key_to_idx = {
+            cfg["key"]: idx
+            for idx, cfg in enumerate(tiers_config)
+            if cfg["key"] is not None
+        }
+        num_named_tiers = len(tier_key_to_idx)
+        # Pre-initialize zoom_rasters_json structure
+        for cfg in tiers_config:
+            for n_cfg in NOISE_CONFIGS:
+                for a_cfg in AIRCRAFT_CONFIGS:
+                    zoom_rasters_json[cfg["id"]][f"{n_cfg['id']}_{a_cfg['id']}"] = {}
 
-            filter_key = f"{noise_id}_{ac_id}"
-            filter_counts_json[filter_key] = len(df_curr)
+        noise_thresholds = np.array([50.0, 60.0, 70.0], dtype=np.float32)
+        first_zoom = next(iter(ZOOM_TIERS.keys()))
 
-            # Render for each altitude tier + combined layer
-            for cfg in tiers_config:
-                lid = cfg["id"]
-                tkey = cfg["key"]
+        for ztier_name, z_cfg in ZOOM_TIERS.items():
+            grid_h = z_cfg["grid_h"]
+            grid_w = z_cfg["grid_w"]
+            n_pixels = grid_h * grid_w
+            y_edges = np.linspace(lat_min, lat_max, grid_h + 1, dtype=np.float64)
+            x_edges = np.linspace(lon_min, lon_max, grid_w + 1, dtype=np.float64)
 
-                if tkey is None:
-                    tier_pts = df_curr
-                else:
-                    tier_pts = (
-                        df_curr[df_curr["altitude_tier"] == tkey]
-                        if "altitude_tier" in df_curr.columns
-                        else pd.DataFrame()
+            for ac_cfg in AIRCRAFT_CONFIGS:
+                ac_id = ac_cfg["id"]
+                ac_groups = set(ac_cfg["groups"]) if ac_cfg["groups"] else None
+
+                # 4 disjoint noise buckets (<50, 50-60, 60-70, >=70) x (6 named tiers + 1 other)
+                grids = np.zeros(
+                    (4, num_named_tiers + 1, grid_h, grid_w), dtype=np.uint32
+                )
+                bucket_counts = np.zeros(4, dtype=np.int64)
+
+                for batch in pf.iter_batches(batch_size=300000, columns=read_cols):
+                    lats_b = (
+                        batch.column("latitude")
+                        .to_numpy(zero_copy_only=False)
+                        .astype(np.float32, copy=False)
                     )
+                    lons_b = (
+                        batch.column("longitude")
+                        .to_numpy(zero_copy_only=False)
+                        .astype(np.float32, copy=False)
+                    )
+                    mask = (
+                        (lats_b >= lat_min)
+                        & (lats_b <= lat_max)
+                        & (lons_b >= lon_min)
+                        & (lons_b <= lon_max)
+                    )
+                    if ac_groups is not None and "aircraft_type_group" in read_cols:
+                        grp_s = batch.column("aircraft_type_group").to_pandas()
+                        mask &= grp_s.isin(ac_groups).to_numpy(dtype=bool, copy=False)
+                        del grp_s
 
-                if tier_pts.empty:
-                    zoom_rasters_json[lid][filter_key] = {
-                        ztier: "" for ztier in ZOOM_TIERS
-                    }
-                else:
-                    lats = tier_pts["latitude"].to_numpy(dtype=np.float32, copy=False)
-                    lons = tier_pts["longitude"].to_numpy(dtype=np.float32, copy=False)
+                    if not mask.any():
+                        continue
 
-                    tier_zoom_dict: dict[str, str] = {}
-                    for ztier_name, z_cfg in ZOOM_TIERS.items():
-                        uri = render_single_zoom_raster(
-                            lats,
-                            lons,
-                            None,
-                            lat_min,
-                            lat_max,
-                            lon_min,
-                            lon_max,
-                            luts[lid],
-                            z_cfg,
+                    lats_m = lats_b[mask].astype(np.float64)
+                    lons_m = lons_b[mask].astype(np.float64)
+                    yi = np.searchsorted(y_edges, lats_m, side="right") - 1
+                    xi = np.searchsorted(x_edges, lons_m, side="right") - 1
+                    yi[lats_m == lat_max] = grid_h - 1
+                    xi[lons_m == lon_max] = grid_w - 1
+                    in_hist = (yi >= 0) & (yi < grid_h) & (xi >= 0) & (xi < grid_w)
+                    flat_idx = yi * grid_w + xi
+
+                    if "ground_noise_dba" in read_cols:
+                        noise_m = (
+                            batch.column("ground_noise_dba")
+                            .to_numpy(zero_copy_only=False)
+                            .astype(np.float32, copy=False)[mask]
                         )
-                        tier_zoom_dict[ztier_name] = uri
+                        nb = np.searchsorted(noise_thresholds, noise_m, side="right")
+                        nb[np.isnan(noise_m)] = 0
+                    else:
+                        nb = np.zeros(len(flat_idx), dtype=np.int64)
 
-                    zoom_rasters_json[lid][filter_key] = tier_zoom_dict
+                    if "altitude_tier" in read_cols:
+                        tier_cat = pd.Categorical(
+                            batch.column("altitude_tier").to_pandas()[mask]
+                        )
+                        lut_t = np.array(
+                            [
+                                tier_key_to_idx.get(str(c), num_named_tiers)
+                                for c in tier_cat.categories
+                            ],
+                            dtype=np.int64,
+                        )
+                        tc = tier_cat.codes
+                        ti = np.where(
+                            tc >= 0, lut_t[np.maximum(tc, 0)], num_named_tiers
+                        )
+                        del tier_cat
+                    else:
+                        ti = np.full(len(flat_idx), num_named_tiers, dtype=np.int64)
 
-            noise_desc = f"Noise: {noise_cfg['label']}"
-            print(
-                f"  ✓ Processed Filter [{noise_desc} ∩ Aircraft: {ac_cfg['label']}]: {len(df_curr):,} waypoints"
-            )
+                    for b_val in range(4):
+                        b_mask = nb == b_val
+                        if not b_mask.any():
+                            continue
+                        bucket_counts[b_val] += int(b_mask.sum())
+                        bh_mask = b_mask & in_hist
+                        if not bh_mask.any():
+                            continue
+                        f_b = flat_idx[bh_mask]
+                        t_b = ti[bh_mask]
+                        for t_val in range(num_named_tiers + 1):
+                            t_mask = t_b == t_val
+                            if t_mask.any():
+                                grids[b_val, t_val] += (
+                                    np.bincount(f_b[t_mask], minlength=n_pixels)
+                                    .astype(np.uint32)
+                                    .reshape(grid_h, grid_w)
+                                )
+
+                # Cumulative noise sum in-place: [0]=All, [1]=50+, [2]=60+, [3]=70+
+                for b_val in (2, 1, 0):
+                    grids[b_val] += grids[b_val + 1]
+                    bucket_counts[b_val] += bucket_counts[b_val + 1]
+
+                for b_val, noise_cfg in enumerate(NOISE_CONFIGS):
+                    noise_id = noise_cfg["id"]
+                    filter_key = f"{noise_id}_{ac_id}"
+                    if ztier_name == first_zoom:
+                        filter_counts_json[filter_key] = int(bucket_counts[b_val])
+                        if noise_id == "none" and ac_id == "all":
+                            total_unfiltered_pts = int(bucket_counts[b_val])
+
+                    for cfg in tiers_config:
+                        lid = cfg["id"]
+                        tkey = cfg["key"]
+                        if tkey is None:
+                            hist = grids[b_val].sum(axis=0, dtype=np.uint32)
+                        else:
+                            hist = grids[b_val, tier_key_to_idx[tkey]]
+                        zoom_rasters_json[lid][filter_key][ztier_name] = (
+                            render_zoom_raster_from_hist(hist, luts[lid], z_cfg)
+                        )
+                        if tkey is None:
+                            del hist
+
+                del grids
+                _release_memory()
+                print(
+                    f"  ✓ Streamed Zoom [{ztier_name}] × Aircraft [{ac_cfg['label']}]: {int(bucket_counts[0]):,} waypoints"
+                )
+        del pf
+    else:
+        # In-memory DataFrame path (lightweight preview fallback)
+        for noise_cfg in NOISE_CONFIGS:
+            noise_id = noise_cfg["id"]
+            noise_val = noise_cfg["val"]
+
+            if noise_val is None or "ground_noise_dba" not in df.columns:
+                df_noise = df
+            else:
+                df_noise = df[df["ground_noise_dba"] >= noise_val]
+
+            for ac_cfg in AIRCRAFT_CONFIGS:
+                ac_id = ac_cfg["id"]
+                ac_groups = ac_cfg["groups"]
+                if ac_groups is None or "aircraft_type_group" not in df.columns:
+                    df_curr = df_noise
+                else:
+                    df_curr = df_noise[df_noise["aircraft_type_group"].isin(ac_groups)]
+
+                filter_key = f"{noise_id}_{ac_id}"
+                filter_counts_json[filter_key] = len(df_curr)
+
+                for cfg in tiers_config:
+                    lid = cfg["id"]
+                    tkey = cfg["key"]
+
+                    if tkey is None:
+                        tier_pts = df_curr
+                    else:
+                        tier_pts = (
+                            df_curr[df_curr["altitude_tier"] == tkey]
+                            if "altitude_tier" in df_curr.columns
+                            else pd.DataFrame()
+                        )
+
+                    if tier_pts.empty:
+                        zoom_rasters_json[lid][filter_key] = {
+                            ztier: "" for ztier in ZOOM_TIERS
+                        }
+                    else:
+                        lats = tier_pts["latitude"].to_numpy(
+                            dtype=np.float32, copy=False
+                        )
+                        lons = tier_pts["longitude"].to_numpy(
+                            dtype=np.float32, copy=False
+                        )
+
+                        tier_zoom_dict: dict[str, str] = {}
+                        for ztier_name, z_cfg in ZOOM_TIERS.items():
+                            uri = render_single_zoom_raster(
+                                lats,
+                                lons,
+                                None,
+                                lat_min,
+                                lat_max,
+                                lon_min,
+                                lon_max,
+                                luts[lid],
+                                z_cfg,
+                            )
+                            tier_zoom_dict[ztier_name] = uri
+
+                        zoom_rasters_json[lid][filter_key] = tier_zoom_dict
+
+                noise_desc = f"Noise: {noise_cfg['label']}"
+                print(
+                    f"  ✓ Processed Filter [{noise_desc} ∩ Aircraft: {ac_cfg['label']}]: {len(df_curr):,} waypoints"
+                )
+        t_min = (
+            int(df["timestamp"].min())
+            if ("timestamp" in df.columns and not df.empty)
+            else 0
+        )
+        t_max = (
+            int(df["timestamp"].max())
+            if ("timestamp" in df.columns and not df.empty)
+            else 0
+        )
+        total_unfiltered_pts = len(df)
 
     # Add ImageOverlays to Folium map with default initial state (Noise: none (All), Aircraft: all, Zoom: low)
     DEFAULT_INITIAL_FILTER = "none_all"
@@ -483,16 +680,6 @@ def build_public_density_map(
         overlay_var_names[lid] = io.get_name()
 
     # 4. Metadata Calculations
-    t_min = (
-        int(df["timestamp"].min())
-        if ("timestamp" in df.columns and not df.empty)
-        else 0
-    )
-    t_max = (
-        int(df["timestamp"].max())
-        if ("timestamp" in df.columns and not df.empty)
-        else 0
-    )
     start_str = (
         datetime.fromtimestamp(t_min, tz=UTC).strftime("%Y-%m-%d %H:%M UTC")
         if t_min
@@ -506,7 +693,6 @@ def build_public_density_map(
     span_hrs = (t_max - t_min) / 3600.0 if (t_max and t_min) else 0.0
 
     map_var_name = m.get_name()
-    total_unfiltered_pts = len(df)
 
     # 5. UI Elements: Header Banner, Filter Selectors, Legend & Dynamic Adapter Script
     ui_and_zoom_script = f"""
@@ -835,9 +1021,7 @@ def build_public_density_map(
     print(
         f"💾 Multi-Filter Density Heatmap exported to: {output_html_path} ({file_size_kb:.1f} KB / {file_size_kb / 1024.0:.2f} MB)"
     )
-    if loaded_from_file:
-        del df
-        gc.collect()
+    _release_memory()
     return m
 
 
@@ -848,35 +1032,8 @@ if __name__ == "__main__":
     if not os.path.exists(parquet_path):
         sys.exit(f"❌ Input parquet file not found: {parquet_path}")
 
-    print(f"📂 Loading trajectory points from: {parquet_path}")
-    desired_cols = [
-        "latitude",
-        "longitude",
-        "altitude_tier",
-        "ground_noise_dba",
-        "aircraft_type_group",
-        "timestamp",
-    ]
-    try:
-        df_data = pd.read_parquet(parquet_path, columns=desired_cols)
-    except Exception:  # noqa: BLE001
-        df_data = pd.read_parquet(parquet_path)
-    if "latitude" in df_data.columns:
-        df_data["latitude"] = df_data["latitude"].astype(np.float32)
-    if "longitude" in df_data.columns:
-        df_data["longitude"] = df_data["longitude"].astype(np.float32)
-    if "altitude_tier" in df_data.columns:
-        df_data["altitude_tier"] = df_data["altitude_tier"].astype("category")
-    if "aircraft_type_group" in df_data.columns:
-        df_data["aircraft_type_group"] = df_data["aircraft_type_group"].astype(
-            "category"
-        )
-    print(
-        f"📊 Loaded {len(df_data):,} records ({df_data.memory_usage(deep=True).sum() / 1024 / 1024:.2f} MB in RAM)"
-    )
-
     build_public_density_map(
-        df=df_data,
+        df=parquet_path,
         lat_min=DEFAULT_LAT_MIN,
         lat_max=DEFAULT_LAT_MAX,
         lon_min=DEFAULT_LON_MIN,
